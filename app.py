@@ -7,7 +7,7 @@ import yfinance as yf
 from engine import prepare_bars, build_timeframe_view, backtest
 
 st.set_page_config(page_title="SR Trading Intelligence — Yahoo", page_icon="📈", layout="wide")
-st.title("SR Trading Intelligence V1.1")
+st.title("SR Trading Intelligence V1.2 QA")
 st.caption("Yahoo Finance data | 1m · 5m · 15m · 30m | Research & Paper Backtesting")
 
 with st.sidebar:
@@ -58,31 +58,67 @@ def fetch_yahoo(ticker: str, interval: str, period_choice: str, include_prepost:
         multi_level_index=False, timeout=20
     )
 
-def normalize_yahoo(df):
+def normalize_yahoo(df, interval):
     if df is None or df.empty:
         raise ValueError("Yahoo Finance 沒有返回資料。請縮短日期範圍、檢查股票代號或稍後重試。")
     out = df.copy()
     if isinstance(out.columns, pd.MultiIndex):
-        # yfinance can return MultiIndex columns even for a single ticker.
         out.columns = [c[0] if isinstance(c, tuple) else c for c in out.columns]
     out.columns = [str(c).strip().lower().replace(" ", "_") for c in out.columns]
-    aliases = {"adj_close": "adj_close"}
-    out = out.rename(columns=aliases)
     out.index.name = "timestamp"
     out = out.reset_index()
     if "datetime" in out.columns and "timestamp" not in out.columns:
         out = out.rename(columns={"datetime": "timestamp"})
-    # Yahoo may return a Date column for some intervals.
     if "date" in out.columns and "timestamp" not in out.columns:
         out = out.rename(columns={"date": "timestamp"})
-    return prepare_bars(out)
+
+    parsed = pd.to_datetime(out["timestamp"], errors="coerce")
+    if parsed.isna().any():
+        raise ValueError(f"{interval} timestamp 有無法解析的值。")
+    if getattr(parsed.dt, "tz", None) is None:
+        raise ValueError(f"{interval} Yahoo timestamp 沒有時區資訊；拒絕自行假設為美東時間。")
+
+    delta_minutes = {"1m": 1, "5m": 5, "15m": 15, "30m": 30}[interval]
+    aligned = (parsed.dt.second.eq(0) & parsed.dt.microsecond.eq(0) &
+               parsed.dt.nanosecond.eq(0) & (parsed.dt.minute % delta_minutes).eq(0))
+    misaligned = int((~aligned).sum())
+    misaligned_examples = parsed.loc[~aligned].astype(str).head(3).tolist()
+    # Drop only malformed rows; retain valid bars and expose the exclusion count.
+    out = out.loc[aligned].copy()
+    if len(out) < 2:
+        raise ValueError(f"{interval} 可用 timestamp 少於兩根；無法安全分析。異常例子：{misaligned_examples}")
+
+    bars = prepare_bars(out)
+    idx = bars.index
+    interval_delta = pd.Timedelta(minutes=delta_minutes)
+    now_utc = pd.Timestamp.now(tz="UTC")
+    # Yahoo intraday timestamps are treated as bar-start labels; retain a publication buffer.
+    cutoff = now_utc - pd.Timedelta(seconds=60)
+    complete_mask = (idx.tz_convert("UTC") + interval_delta) <= cutoff
+    removed_incomplete = int((~complete_mask).sum())
+    bars = bars.loc[complete_mask]
+    if len(bars) < 2:
+        raise ValueError(f"{interval} 完成 K 線不足；可能是盤中尚未形成足夠資料。")
+
+    gaps = bars.index.to_series().diff().dropna()
+    gap_count = int((gaps > interval_delta * 1.5).sum())
+    quality = {
+        "週期": interval, "有效 K 線": len(bars), "時區": str(bars.index.tz),
+        "首根時間": str(bars.index.min()), "最後完成 K 線起點": str(bars.index.max()),
+        "排除未完成／緩衝 K 線": removed_incomplete,
+        "排除未對齊 timestamp": misaligned,
+        "大於單一週期的時間間隔": gap_count,
+        "時間戳檢查": "有異常列已排除" if misaligned else "通過（有時區、週期對齊）",
+    }
+    return bars, removed_incomplete, quality
 
 with st.spinner(f"正在從 Yahoo Finance 下載 {symbol} 數據…"):
     try:
-        data = {}
+        data, incomplete_removed, quality_rows = {}, {}, []
         for interval in ["1m", "5m", "15m", "30m"]:
             raw = fetch_yahoo(symbol, interval, history_choice, prepost)
-            data[interval] = normalize_yahoo(raw)
+            data[interval], incomplete_removed[interval], quality = normalize_yahoo(raw, interval)
+            quality_rows.append(quality)
     except Exception as exc:
         st.error(f"下載或整理 Yahoo Finance 數據失敗：{exc}")
         st.info("可稍後重試；Yahoo Finance 是非保證可用的免費數據來源，亦可能限流。")
@@ -96,9 +132,14 @@ for col, tf in zip(cols, ["1m", "5m", "15m", "30m"]):
     with col:
         st.metric(f"{tf} K 線數", f"{len(df):,}")
         st.caption(f"{df.index.min()} 至")
-        st.caption(f"{df.index.max()}")
+        st.caption(f"最後完成 K 線：{df.index.max()}")
+        st.caption(f"排除未完成 K 線：{incomplete_removed[tf]} 根")
 
 st.warning("Yahoo Finance 免費數據可能延遲、缺漏或受限流影響。請勿將本頁顯示視為可成交報價；本版本只作研究及模擬，不會自動下單。")
+
+st.subheader("資料品質報告")
+st.dataframe(pd.DataFrame(quality_rows), use_container_width=True, hide_index=True)
+st.caption("程式按 Yahoo intraday timestamp 為 K 線起點處理；若回傳時間戳無時區或未按週期對齊，會停止該批數據，而不是猜測修正。")
 
 st.subheader("四個週期支撐／阻力")
 tf_cols = st.columns(4)
@@ -154,6 +195,9 @@ st.markdown("""
 - 1m、5m、15m、30m 分別從 Yahoo 下載，不把 1m 缺失歷史偽裝成較長週期歷史。
 - Yahoo/yfinance 文件指出日內數據受最近 60 日限制；1m 實際通常更短，約最近 7 日。30m 由 Yahoo 端以 15m 資料重採樣。 
 - 支撐／阻力使用之前已完成的 K 線計算，當前 K 線不參與自身水平計算。
+- 按 Yahoo/yfinance intraday timestamp 為 K 線起點處理，完成時間 = timestamp + interval，再以 UTC 現在時間減 60 秒作緩衝。
+- 不會把無時區 timestamp 自動假設為美東時間；不符合週期起點對齊的 timestamp 會拒絕進入訊號計算。
+- 資料品質報告列出有效 K 線、時區、最後完成 K 線、排除數量及異常時間間隔。
 - 本回測只使用 1m 數據，故回測期間受 1m 可用範圍限制。
 - 目前 5m/15m/30m 用於可視化支撐阻力，尚未把它們強制加入入場條件；是否有幫助必須做對照測試。
 - Yahoo 免費數據並非交易所直接行情，可能延遲、修訂、缺漏或限流；回測結果不等於實際成交結果。
