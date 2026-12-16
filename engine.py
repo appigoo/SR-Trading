@@ -26,7 +26,11 @@ def prepare_bars(df: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("high 不可低於 open/close/low。")
     if (df["low"] > df[["open", "close", "high"]].min(axis=1)).any():
         raise ValueError("low 不可高於 open/close/high。")
-    df = df.sort_values("timestamp").drop_duplicates("timestamp", keep="last").set_index("timestamp")
+    df = df.sort_values("timestamp")
+    duplicate_count = int(df["timestamp"].duplicated(keep=False).sum())
+    if duplicate_count:
+        raise ValueError(f"timestamp 有 {duplicate_count} 筆重複紀錄；拒絕靜默刪除。")
+    df = df.set_index("timestamp")
     if len(df) < 2:
         raise ValueError("至少需要兩根 K 線。")
     return df[["open", "high", "low", "close", "volume"]].astype(float)
@@ -95,9 +99,23 @@ def backtest(bars, lookback, tolerance, atr_period, rr, strategy, initial_capita
             target_hit = row["high"] >= position["target"] if d == 1 else row["low"] <= position["target"]
             exit_price, reason = None, None
             if stop_hit:
-                exit_price, reason = position["stop"], "stop"
+                # Model adverse stop gaps at the bar open, not at the unavailable stop price.
+                if d == 1 and float(row["open"]) < position["stop"]:
+                    exit_price = float(row["open"])
+                elif d == -1 and float(row["open"]) > position["stop"]:
+                    exit_price = float(row["open"])
+                else:
+                    exit_price = position["stop"]
+                reason = "stop"
             elif target_hit:
-                exit_price, reason = position["target"], "target"
+                # A favourable gap can receive the opening price; otherwise use the limit target.
+                if d == 1 and float(row["open"]) > position["target"]:
+                    exit_price = float(row["open"])
+                elif d == -1 and float(row["open"]) < position["target"]:
+                    exit_price = float(row["open"])
+                else:
+                    exit_price = position["target"]
+                reason = "target"
             elif i == len(x) - 1:
                 exit_price, reason = row["close"], "end_of_data"
             if exit_price is not None:
